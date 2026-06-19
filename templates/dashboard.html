@@ -363,7 +363,49 @@
       transform: translateY(-1px);
       box-shadow: 0 0 15px rgba(99, 102, 241, 0.4);
     }
-    
+
+    /* --- Export-Dropdown --- */
+    .export-wrap { position: relative; }
+    .export-menu {
+      position: absolute;
+      top: calc(100% + 0.5rem);
+      right: 0;
+      min-width: 220px;
+      background: var(--bg-surface, #1e293b);
+      border: 1px solid var(--border-color);
+      border-radius: 0.75rem;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+      padding: 0.4rem;
+      z-index: 60;
+      display: none;
+    }
+    .export-wrap.open .export-menu { display: block; }
+    .export-menu button {
+      display: flex;
+      width: 100%;
+      align-items: center;
+      gap: 0.6rem;
+      background: transparent;
+      border: none;
+      color: var(--text-primary);
+      padding: 0.6rem 0.75rem;
+      border-radius: 0.5rem;
+      font-size: 0.875rem;
+      text-align: left;
+      cursor: pointer;
+      transition: var(--transition-normal);
+    }
+    .export-menu button:hover:not(:disabled) { background: var(--bg-card-hover); }
+    .export-menu button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .export-menu .export-title {
+      font-weight: 600;
+      color: var(--text-secondary, #9ca3af);
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding: 0.4rem 0.75rem 0.2rem;
+    }
+
     /* --- Tab Navigation --- */
     .tabs-nav {
       display: flex;
@@ -1755,6 +1797,24 @@
           </svg>
           Aktualisieren
         </button>
+
+        <div class="export-wrap" id="export-wrap">
+          <button class="btn-share" id="btn-export" onclick="toggleExportMenu(event)" title="Module als Excel-Tabelle exportieren">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 10v6m0 0l-3-3m3 3l3-3M4 6a2 2 0 012-2h12a2 2 0 012 2v12a2 2 0 01-2 2H6a2 2 0 01-2-2V6z" />
+            </svg>
+            Export
+          </button>
+          <div class="export-menu" id="export-menu">
+            <div class="export-title">Als Excel (.xlsx)</div>
+            <button onclick="exportXlsx('all')">
+              <span>Alle Module</span>
+            </button>
+            <button id="export-selected-btn" onclick="exportXlsx('selected')">
+              <span>Nur Auswahl (<span id="export-selected-count">0</span>)</span>
+            </button>
+          </div>
+        </div>
 
         <div class="selection-badge" onclick="navigateToTab('timetable')">
           <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
@@ -3501,6 +3561,150 @@
       });
     }
     
+    /* --- Excel-Export --- */
+    function toggleExportMenu(ev) {
+      if (ev) ev.stopPropagation();
+      const wrap = document.getElementById('export-wrap');
+      if (!wrap) return;
+      // Auswahl-Zähler aktualisieren + "Nur Auswahl" deaktivieren wenn leer
+      const count = selectedModuleIds.size;
+      const cntEl = document.getElementById('export-selected-count');
+      if (cntEl) cntEl.textContent = count;
+      const selBtn = document.getElementById('export-selected-btn');
+      if (selBtn) selBtn.disabled = count === 0;
+      wrap.classList.toggle('open');
+    }
+
+    // Menü schliessen, wenn ausserhalb geklickt wird
+    document.addEventListener('click', (e) => {
+      const wrap = document.getElementById('export-wrap');
+      if (wrap && wrap.classList.contains('open') && !wrap.contains(e.target)) {
+        wrap.classList.remove('open');
+      }
+    });
+
+    // Erstes nicht-leeres Feld (für DE-/EN-Fallback bei rein englischen Modulen).
+    function pickField(...vals) {
+      for (const v of vals) { if (v && String(v).trim()) return v; }
+      return '';
+    }
+
+    // Spalten-Definition: Reihenfolge + Breite + Zeilenumbruch (wrap) für lange Texte.
+    // Textfelder mit englischer Variante fallen auf das EN-Feld zurück, wenn das
+    // deutsche leer ist (z.B. englischsprachige Module ohne deutschen Beschrieb).
+    const EXPORT_COLUMNS = [
+      { label: 'Modulnummer',      width: 18, wrap: false, get: m => m.planSemesterModulId || '' },
+      { label: 'Titel',            width: 38, wrap: true,  get: m => pickField(m.title, m.titleEN) },
+      { label: 'Hochschule',       width: 16, wrap: false, get: m => m.Hochschule || m.hochschule || '' },
+      { label: 'ECTS',             width: 7,  wrap: false, get: m => (m.ectsNum || m.ects || '') },
+      { label: 'Sprache',          width: 11, wrap: false, get: m => m.detectedLang || m.language || '' },
+      { label: 'Dozierende',       width: 26, wrap: true,  get: m => m.teachers || '' },
+      { label: 'Studiengang',      width: 30, wrap: true,  get: m => pickField(m.studyPrograms, m.studyProgramsEN) },
+      { label: 'Modultyp',         width: 20, wrap: true,  get: m => pickField(m.moduleTypes, m.moduleTypesEN) },
+      { label: 'Tag & Zeit',       width: 26, wrap: true,  get: m => { const s = formatSlots(m); return s === 'Unregelmässig' ? '' : s; } },
+      { label: 'Raum',             width: 16, wrap: true,  get: m => exportRooms(m) },
+      { label: 'Zeitraum',         width: 22, wrap: false, get: m => exportDateRange(m) },
+      { label: 'Kurzbeschrieb',    width: 60, wrap: true,  get: m => pickField(m.courseContent, m.courseContentEN) },
+      { label: 'Leistungsnachweis',width: 45, wrap: true,  get: m => pickField(m.assessment, m.assessmentEN, m.performanceRecords) },
+      { label: 'Voraussetzungen',  width: 40, wrap: true,  get: m => pickField(m.requirements, m.requirementsEN) },
+      { label: 'Link',             width: 30, wrap: false, get: m => m.url || '' },
+    ];
+
+    function exportRooms(m) {
+      if (!m.slots || m.slots.length === 0) return m.lektionRooms || '';
+      const rooms = new Set();
+      m.slots.forEach(s => { if (s.room) s.room.split(',').forEach(r => { const t = r.trim(); if (t) rooms.add(t); }); });
+      return Array.from(rooms).join(', ');
+    }
+
+    function exportDateRange(m) {
+      const a = m.lektionFirstDate || '';
+      const b = m.lektionLastDate || '';
+      if (a && b) return a === b ? a : `${a} – ${b}`;
+      return a || b || '';
+    }
+
+    function buildExportRows(modules) {
+      const columns = EXPORT_COLUMNS.map(c => ({ label: c.label, width: c.width, wrap: c.wrap }));
+      const rows = modules.map(m => EXPORT_COLUMNS.map(c => {
+        const v = c.get(m);
+        return (v === null || v === undefined) ? '' : String(v);
+      }));
+      return { columns, rows };
+    }
+
+    async function exportXlsx(scope) {
+      const wrap = document.getElementById('export-wrap');
+      if (wrap) wrap.classList.remove('open');
+
+      const modules = scope === 'selected' ? getSelectedModules() : modulesList;
+      if (!modules || modules.length === 0) {
+        showToast(scope === 'selected' ? 'Keine Module ausgewählt.' : 'Keine Module zum Exportieren.');
+        return;
+      }
+
+      const { columns, rows } = buildExportRows(modules);
+      const semLabel = (currentSemester || 'Module');
+      const scopeLabel = scope === 'selected' ? 'Auswahl' : 'alle';
+      const payload = {
+        filenameBase: `Modulplaner_${semLabel}_${scopeLabel}`,
+        sheetName: scope === 'selected' ? 'Auswahl' : 'Alle Module',
+        columns,
+        rows,
+      };
+
+      // Natives Fenster (pywebview): „Speichern unter…"-Dialog -> Nutzer wählt Ort.
+      if (window.pywebview && window.pywebview.api && window.pywebview.api.save_xlsx) {
+        showToast('Speicherort wählen …');
+        try {
+          const res = await window.pywebview.api.save_xlsx(JSON.stringify(payload));
+          if (res && res.saved) {
+            const name = (res.path || '').split(/[\\/]/).pop();
+            showToast(`Gespeichert: ${name}`);
+          } else if (res && res.cancelled) {
+            showToast('Export abgebrochen.');
+          } else {
+            showToast('Export fehlgeschlagen.' + (res && res.error ? ' ' + res.error : ''));
+          }
+        } catch (err) {
+          console.error('Export fehlgeschlagen:', err);
+          showToast('Export fehlgeschlagen.');
+        }
+        return;
+      }
+
+      // Browser-Fallback: direkter Download.
+      showToast('Excel wird erstellt …');
+      try {
+        const resp = await fetch('/api/export', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+
+        // Dateiname aus Content-Disposition, sonst Fallback
+        let filename = `${payload.filenameBase}.xlsx`;
+        const cd = resp.headers.get('Content-Disposition') || '';
+        const match = cd.match(/filename="?([^"]+)"?/);
+        if (match) filename = match[1];
+
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast(`${rows.length} Module exportiert.`);
+      } catch (err) {
+        console.error('Export fehlgeschlagen:', err);
+        showToast('Export fehlgeschlagen.');
+      }
+    }
+
     function copyShareCodes() {
       const input = document.getElementById('share-codes-input');
       if (!input || !input.value) {
