@@ -15,17 +15,19 @@ Endpunkte:
 
 import os
 import sys
+import io
 import json
 import time
 import socket
 import threading
 import webbrowser
+from datetime import date
 
 HOST = "127.0.0.1"
 PORT = 8000
 URL = f"http://{HOST}:{PORT}"
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, send_from_directory, send_file
 
 import scraper_core
 import extra_modules
@@ -186,6 +188,87 @@ def api_refresh():
     return jsonify({"state": "loading", "message": "Neu-Laden gestartet"}), 202
 
 
+def _build_export_xlsx(payload):
+    """Baut aus einem generischen Spalten/Zeilen-Payload eine gestylte .xlsx.
+
+    Das Frontend liefert die fertig formatierten Werte (es kennt alle berechneten
+    Felder) — hier wird nur das Layout/Styling gesetzt, keine FHNW-Feldlogik.
+    Payload: {filenameBase, sheetName, columns:[{label,width,wrap}], rows:[[...]]}.
+    Rückgabe: (bytes, download_name).
+    """
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    columns = payload.get("columns") or []
+    rows = payload.get("rows") or []
+
+    sheet_name = (payload.get("sheetName") or "Module")[:31]  # Excel-Limit: 31 Zeichen
+    wb = Workbook()
+    ws = wb.active
+    ws.title = sheet_name
+
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill("solid", fgColor="2F4858")
+    header_align = Alignment(vertical="center", wrap_text=True)
+    wrap_align = Alignment(vertical="top", wrap_text=True)
+    top_align = Alignment(vertical="top")
+
+    # Kopfzeile
+    for col_idx, col in enumerate(columns, start=1):
+        cell = ws.cell(row=1, column=col_idx, value=col.get("label", ""))
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = header_align
+        letter = get_column_letter(col_idx)
+        ws.column_dimensions[letter].width = col.get("width", 18)
+
+    # Datenzeilen
+    for row_idx, row in enumerate(rows, start=2):
+        for col_idx, col in enumerate(columns, start=1):
+            value = row[col_idx - 1] if col_idx - 1 < len(row) else ""
+            value = "" if value is None else str(value)
+            cell = ws.cell(row=row_idx, column=col_idx, value=value)
+            cell.alignment = wrap_align if col.get("wrap") else top_align
+            if value.startswith("http://") or value.startswith("https://"):
+                cell.hyperlink = value
+                cell.font = Font(color="0563C1", underline="single")
+
+    # Fixierte Kopfzeile + Autofilter über die gesamte Datenfläche
+    ws.freeze_panes = "A2"
+    last_col = get_column_letter(len(columns))
+    ws.auto_filter.ref = f"A1:{last_col}{max(len(rows) + 1, 1)}"
+    ws.row_dimensions[1].height = 28
+
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    base = "".join(c for c in str(payload.get("filenameBase") or "Modulplaner")
+                   if c.isalnum() or c in ("_", "-"))
+    download_name = f"{base}_{date.today().isoformat()}.xlsx"
+    return buf.getvalue(), download_name
+
+
+@app.route("/api/export", methods=["POST"])
+def api_export():
+    """Erzeugt die .xlsx und liefert sie als Download (Browser-Fallback).
+
+    Im nativen Fenster läuft der Export stattdessen über die pywebview-Bridge
+    (`_NativeApi.save_xlsx`) mit einem echten „Speichern unter…"-Dialog.
+    """
+    payload = request.get_json(silent=True) or {}
+    if not payload.get("columns"):
+        return jsonify({"error": "keine Spalten"}), 400
+
+    data, download_name = _build_export_xlsx(payload)
+    return send_file(
+        io.BytesIO(data),
+        as_attachment=True,
+        download_name=download_name,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
 def _open_browser():
     try:
         webbrowser.open(URL)
@@ -218,6 +301,52 @@ class _NativeApi:
         if url:
             webbrowser.open(url)
         return True
+
+    def save_xlsx(self, payload_json):
+        """Öffnet einen nativen „Speichern unter…"-Dialog und schreibt die .xlsx
+        an den gewählten Ort. Rückgabe an JS: {saved, path} | {cancelled} | {error}.
+
+        Nötig, weil der Browser-Download (`<a download>`) im WKWebView/WebView2 des
+        nativen Fensters keine Datei speichert. So wählt der/die Nutzer:in Ort und
+        Namen selbst und legt die Datei manuell ab."""
+        import webview
+
+        try:
+            payload = json.loads(payload_json) if isinstance(payload_json, str) else payload_json
+        except (ValueError, TypeError):
+            return {"error": "Ungültige Export-Daten"}
+        if not payload or not payload.get("columns"):
+            return {"error": "Keine Spalten zum Exportieren"}
+
+        try:
+            data, download_name = _build_export_xlsx(payload)
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"Erzeugung fehlgeschlagen: {exc}"}
+
+        window = webview.windows[0] if webview.windows else None
+        if window is None:
+            return {"error": "Kein Fenster verfügbar"}
+
+        # pywebview prüft den Filter-String streng (parse_file_type): Beschreibung nur
+        # [Wortzeichen/Leerzeichen] (kein Bindestrich!), gefolgt von '(*.ext)'.
+        result = window.create_file_dialog(
+            webview.SAVE_DIALOG,
+            save_filename=download_name,
+            file_types=("Excel Datei (*.xlsx)", "Alle Dateien (*.*)"),
+        )
+        if not result:
+            return {"cancelled": True}
+
+        # create_file_dialog liefert je nach Plattform/Version einen String oder ein Tupel.
+        path = result if isinstance(result, str) else result[0]
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        try:
+            with open(path, "wb") as f:
+                f.write(data)
+        except OSError as exc:
+            return {"error": f"Speichern fehlgeschlagen: {exc}"}
+        return {"saved": True, "path": path}
 
 
 def _install_macos_edit_menu():
