@@ -38,25 +38,43 @@ jobs:
       - name: Build with PyInstaller
         run: pyinstaller --noconfirm modulplaner.spec
 
+      - name: Versionsstring bestimmen
+        id: ver
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "str=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "str=dev" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Package macOS .app
         if: runner.os == 'macOS'
         run: |
           cd dist
-          zip -ry Modulplaner-macos.zip Modulplaner.app
+          mv "Modulplaner.app" "Modulplaner ${{ steps.ver.outputs.str }}.app"
+          zip -ry "Modulplaner ${{ steps.ver.outputs.str }}-macos.zip" \
+                  "Modulplaner ${{ steps.ver.outputs.str }}.app"
+
+      - name: Windows exe umbenennen
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Move-Item "dist\Modulplaner.exe" "dist\Modulplaner ${{ steps.ver.outputs.str }}.exe"
 
       - name: Upload build artifact (macOS)
         if: runner.os == 'macOS'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/Modulplaner-macos.zip
+          path: "dist/Modulplaner ${{ steps.ver.outputs.str }}-macos.zip"
 
       - name: Upload build artifact (Windows)
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/Modulplaner.exe
+          path: "dist/Modulplaner ${{ steps.ver.outputs.str }}.exe"
 
       - name: Attach to release (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -66,5 +84,5 @@ jobs:
           # Pre-release veröffentlichen (kein manuelles Nachmarkieren nötig).
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
-            dist/Modulplaner-macos.zip
-            dist/Modulplaner.exe
+            dist/Modulplaner*.zip
+            dist/Modulplaner*.exe
