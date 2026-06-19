@@ -25,3 +25,6 @@ Thumbs.db
 
 # Excel-Temp-/Lock-Dateien (entstehen, solange eine Mappe geöffnet ist)
 ~$*.xlsx
+
+# Lokale Zusatzmodul-Arbeitsdatei (nicht ins Repo)
+tools/Zusatzmodule HSI.xlsx
